@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+from selenium import webdriver
+from selenium.common.exceptions import TimeoutException, WebDriverException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.firefox.options import Options
+from selenium.webdriver.firefox.service import Service
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+
+HOME_URL = "https://web.whatsapp.com/"
+LOGIN_URL = HOME_URL
+LOGIN_TIMEOUT_SECONDS = 600
+SEND_TIMEOUT_SECONDS = 60
+TERMUX_X11_DISPLAY = ":0"
+
+SEARCH_BOX_JS = """
+const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+const candidates = Array.from(document.querySelectorAll(
+  '#side [contenteditable="true"], [contenteditable="true"][role="textbox"], div[contenteditable="true"]'
+)).filter(visible);
+for (const el of candidates) {
+  const attrs = [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-tab')]
+    .filter(Boolean)
+    .join(' ');
+  if (/search/i.test(attrs)) return el;
+}
+return candidates[0] || null;
+"""
+
+MESSAGE_BOX_JS = """
+const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+const candidates = Array.from(document.querySelectorAll(
+  'footer [contenteditable="true"], div[role="textbox"][contenteditable="true"], [contenteditable="true"][data-tab]'
+)).filter(visible);
+for (const el of candidates) {
+  const attrs = [el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-tab')]
+    .filter(Boolean)
+    .join(' ');
+  if (/message/i.test(attrs)) return el;
+}
+for (const el of candidates) {
+  if (el.closest('footer')) return el;
+}
+return candidates[candidates.length - 1] || null;
+"""
+
+CHAT_RESULT_JS = """
+const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+const target = arguments[0];
+const normalized = s => (s || '').trim().toLowerCase();
+const candidates = Array.from(document.querySelectorAll('[title], [aria-label]')).filter(visible);
+for (const el of candidates) {
+  const labels = [el.getAttribute('title'), el.getAttribute('aria-label')];
+  if (labels.some(v => normalized(v) === normalized(target))) return el;
+}
+for (const el of candidates) {
+  const labels = [el.getAttribute('title'), el.getAttribute('aria-label')];
+  if (labels.some(v => normalized(v).includes(normalized(target)))) return el;
+}
+return null;
+"""
+
+UNREAD_CHATS_JS = """
+const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+const rows = Array.from(document.querySelectorAll('#pane-side [role="listitem"]')).filter(visible);
+const out = [];
+for (const row of rows) {
+  let unread = 0;
+  for (const el of Array.from(row.querySelectorAll('[aria-label], span, div')).filter(visible)) {
+    const aria = (el.getAttribute('aria-label') || '').trim();
+    const text = (el.innerText || '').trim();
+    const ariaMatch = aria.match(/(\\d+)\\s+unread/i);
+    if (ariaMatch) unread = Math.max(unread, parseInt(ariaMatch[1], 10));
+    if (!aria && /^\\d{1,4}$/.test(text)) unread = Math.max(unread, parseInt(text, 10));
+  }
+  if (unread <= 0) continue;
+  const labels = Array.from(row.querySelectorAll('[title], [aria-label]'))
+    .filter(visible)
+    .map(el => (el.getAttribute('title') || el.getAttribute('aria-label') || '').trim())
+    .filter(Boolean)
+    .filter(v => !/unread/i.test(v));
+  const title = labels.sort((a, b) => b.length - a.length)[0] || null;
+  if (title) out.push({title, unread_count: unread});
+}
+return out;
+"""
+
+CHAT_MESSAGES_JS = """
+const unreadCount = arguments[0];
+const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+const items = Array.from(document.querySelectorAll('[data-pre-plain-text]')).map(el => {
+  const bubble = el.closest('.message-in, .message-out') || el.parentElement;
+  const cls = bubble && bubble.className ? String(bubble.className) : '';
+  const outgoing = cls.includes('message-out');
+  let text = Array.from(el.querySelectorAll('.selectable-text'))
+    .filter(visible)
+    .map(n => (n.innerText || '').trim())
+    .filter(Boolean)
+    .join('\\n');
+  if (!text) {
+    text = Array.from(el.querySelectorAll('span'))
+      .filter(visible)
+      .map(n => (n.innerText || '').trim())
+      .filter(Boolean)
+      .join('\\n');
+  }
+  return {
+    pre: el.getAttribute('data-pre-plain-text') || '',
+    outgoing,
+    text: text.trim(),
+  };
+}).filter(item => item.text);
+let selected = items.filter(item => !item.outgoing).slice(-unreadCount);
+if (selected.length < unreadCount) {
+  selected = items.slice(-unreadCount);
+}
+return selected;
+"""
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def resolve_profiles_root() -> Path:
+    env_dir = os.environ.get("WIT_PROFILE_DIR", "").strip()
+    if env_dir:
+        root = Path(env_dir).expanduser()
+    else:
+        cwd_root = Path.cwd() / ".wprofiles"
+        root = cwd_root if cwd_root.exists() else Path.home() / ".wprofiles"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    return root
+
+
+def sanitize_profile(profile: str) -> str:
+    safe = "".join(c for c in profile if c.isalnum() or c in ("-", "_", ".")).strip(".")
+    if not safe:
+        raise SystemExit("profile name is empty after sanitization")
+    return safe
+
+
+def profile_root(profile: str) -> Path:
+    return resolve_profiles_root() / sanitize_profile(profile)
+
+
+def profile_browser_path(profile: str) -> Path:
+    return profile_root(profile) / "firefox"
+
+
+def profile_browser_dir(profile: str) -> Path:
+    path = profile_browser_path(profile)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def profile_meta_path(profile: str) -> Path:
+    return profile_root(profile) / "meta.json"
+
+
+def load_meta(profile: str) -> dict | None:
+    path = profile_meta_path(profile)
+    if not path.exists():
+        return None
+    with path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def save_meta(profile: str, payload: dict) -> Path:
+    root = profile_root(profile)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = profile_meta_path(profile)
+    tmp = path.with_suffix(".json.tmp")
+    data = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
+
+
+def delete_profile(profile: str) -> None:
+    root = profile_root(profile)
+    if root.exists():
+        shutil.rmtree(root)
+
+
+def rename_profile(old_profile: str, new_profile: str) -> None:
+    old_root = profile_root(old_profile)
+    if not old_root.exists():
+        raise SystemExit(f"profile {old_profile} does not exist")
+
+    new_root = profile_root(new_profile)
+    if new_root.exists():
+        raise SystemExit(f"profile {new_profile} already exists")
+
+    old_root.rename(new_root)
+
+    meta = load_meta(new_profile)
+    if meta is not None:
+        meta["profile"] = sanitize_profile(new_profile)
+        meta["browser_dir"] = str(profile_browser_path(new_profile))
+        meta["updated_at"] = now()
+        save_meta(new_profile, meta)
+
+
+def firefox_binary() -> str:
+    env = os.environ.get("WIT_FIREFOX_BINARY", "").strip()
+    if env:
+        return env
+    for candidate in ("firefox", "firefox-esr", "fennec"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    raise SystemExit(
+        "could not find a Firefox binary. Set WIT_FIREFOX_BINARY to the browser path."
+    )
+
+
+def geckodriver_binary() -> str:
+    env = os.environ.get("WIT_GECKODRIVER", "").strip()
+    if env:
+        return env
+    found = shutil.which("geckodriver")
+    if found:
+        return found
+    raise SystemExit("could not find geckodriver. Set WIT_GECKODRIVER to the driver path.")
+
+
+def ensure_display() -> None:
+    if os.environ.get("DISPLAY", "").strip():
+        return
+
+    termux_x11 = shutil.which("termux-x11")
+    if not termux_x11:
+        raise SystemExit(
+            "no DISPLAY is set and termux-x11 is not installed.\n"
+            "Start an X11 session and export DISPLAY=:0 before running wit."
+        )
+
+    try:
+        subprocess.run(
+            ["am", "start", "-n", "com.termux.x11/com.termux.x11.MainActivity"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        pass
+
+    try:
+        subprocess.Popen(
+            [termux_x11, TERMUX_X11_DISPLAY],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise SystemExit(
+            "failed to start termux-x11 automatically. "
+            "Start Termux:X11 manually and export DISPLAY=:0.\n"
+            f"{exc}"
+        ) from exc
+
+    os.environ["DISPLAY"] = TERMUX_X11_DISPLAY
+    time.sleep(2)
+
+
+def launch_manual_firefox(profile: str, url: str):
+    ensure_display()
+    cmd = [
+        firefox_binary(),
+        "--new-instance",
+        "--profile",
+        str(profile_browser_dir(profile)),
+        url,
+    ]
+    try:
+        return subprocess.Popen(cmd)
+    except OSError as exc:
+        raise SystemExit(f"failed to launch Firefox for manual login: {exc}") from exc
+
+
+def build_driver(profile: str, headless: bool = False) -> webdriver.Firefox:
+    if not headless:
+        ensure_display()
+    options = Options()
+    options.binary_location = firefox_binary()
+    options.add_argument("-profile")
+    options.add_argument(str(profile_browser_dir(profile)))
+    options.add_argument("--new-instance")
+    if headless:
+        options.add_argument("-headless")
+    options.set_preference("dom.webnotifications.enabled", False)
+    options.set_preference("browser.startup.homepage", "about:blank")
+    options.set_preference("browser.shell.checkDefaultBrowser", False)
+    options.set_preference("browser.aboutConfig.showWarning", False)
+    options.set_preference("toolkit.telemetry.reportingpolicy.firstRun", False)
+    service = Service(geckodriver_binary())
+    try:
+        driver = webdriver.Firefox(service=service, options=options)
+        driver.set_window_size(1280, 960)
+        return driver
+    except WebDriverException as exc:
+        raise SystemExit(
+            "failed to launch Firefox via Selenium. "
+            "Check that Firefox and geckodriver are installed and compatible.\n"
+            f"{exc}"
+        ) from exc
+
+
+def body_text(driver: webdriver.Firefox) -> str:
+    try:
+        return driver.execute_script("return document.body ? document.body.innerText : ''") or ""
+    except WebDriverException:
+        return ""
+
+
+def has_css(driver: webdriver.Firefox, selector: str) -> bool:
+    return bool(driver.execute_script("return !!document.querySelector(arguments[0]);", selector))
+
+
+def is_logged_in(driver: webdriver.Firefox) -> bool:
+    text = body_text(driver)
+    if "Scan to log in" in text or "Log in with phone number" in text:
+        return False
+    selectors = (
+        "#pane-side",
+        "#side",
+        "footer [contenteditable='true']",
+        "header [data-icon]",
+        "div[role='grid']",
+    )
+    for selector in selectors:
+        try:
+            if has_css(driver, selector):
+                return True
+        except WebDriverException:
+            continue
+    return False
+
+
+def shows_login_prompt(driver: webdriver.Firefox) -> bool:
+    text = body_text(driver)
+    return "Scan to log in" in text or "Log in with phone number" in text
+
+
+def wait_for_login(
+    driver: webdriver.Firefox,
+    profile: str,
+    timeout_seconds: int,
+    allow_manual_login: bool,
+) -> None:
+    driver.get(HOME_URL)
+    deadline = time.time() + timeout_seconds
+
+    if allow_manual_login:
+        driver.get(LOGIN_URL)
+        print("scan the QR code or log in with your phone in the opened browser window")
+        print("the session will be cached under:", profile_browser_path(profile))
+
+    login_prompt_deadline = time.time() + min(timeout_seconds, 15)
+    while time.time() < deadline:
+        try:
+            if is_logged_in(driver):
+                return
+            if not allow_manual_login and shows_login_prompt(driver) and time.time() >= login_prompt_deadline:
+                raise SystemExit(
+                    f"no logged-in WhatsApp session found for {profile}.\n"
+                    f"Run `wit auth {profile}` in visible mode first."
+                )
+        except WebDriverException:
+            pass
+        time.sleep(2)
+
+    if allow_manual_login:
+        raise SystemExit(
+            f"timed out waiting for WhatsApp login after {timeout_seconds} seconds. "
+            "Re-run the command and complete login in the browser."
+        )
+
+    raise SystemExit(
+        f"no logged-in WhatsApp session found for {profile}.\n"
+        f"Run `wit auth {profile}` in visible mode first."
+    )
+
+
+def wait_clickable(driver: webdriver.Firefox, selectors: list[str], timeout_seconds: int):
+    deadline = time.time() + timeout_seconds
+    last_error = None
+    while time.time() < deadline:
+        for selector in selectors:
+            try:
+                element = WebDriverWait(driver, 1).until(
+                    EC.element_to_be_clickable((By.CSS_SELECTOR, selector))
+                )
+                return element
+            except TimeoutException as exc:
+                last_error = exc
+        time.sleep(1)
+    raise SystemExit(f"could not find a clickable element for selectors: {selectors}\n{last_error}")
+
+
+def wait_js_element(driver: webdriver.Firefox, script: str, timeout_seconds: int, description: str):
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        try:
+            element = driver.execute_script(script)
+            if element:
+                return element
+        except WebDriverException:
+            pass
+        time.sleep(1)
+    raise SystemExit(f"could not find {description}")
+
+
+def wait_js_value(driver: webdriver.Firefox, script: str, timeout_seconds: int, description: str):
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        try:
+            value = driver.execute_script(script)
+            if value:
+                return value
+        except WebDriverException:
+            pass
+        time.sleep(1)
+    raise SystemExit(f"could not get {description}")
+
+
+def update_meta(profile: str, action: str) -> None:
+    meta = load_meta(profile) or {"profile": sanitize_profile(profile)}
+    meta["browser_dir"] = str(profile_browser_dir(profile))
+    meta["last_action"] = action
+    meta["updated_at"] = now()
+    save_meta(profile, meta)
+
+
+def keep_window_open(driver: webdriver.Firefox) -> None:
+    print("browser is still open. Press Enter here to close it.")
+    try:
+        input()
+    except EOFError:
+        time.sleep(30)
+
+
+def ensure_session(profile: str, keep_open: bool, headless: bool) -> None:
+    if headless:
+        raise SystemExit("headless auth is not supported. Run `wit auth <profile>` without --headless.")
+    print("opening normal Firefox for WhatsApp login")
+    print("log in there, then close Firefox and press Enter here")
+    proc = launch_manual_firefox(profile, LOGIN_URL)
+    try:
+        input()
+    except EOFError:
+        pass
+
+    if proc.poll() is None:
+        print("Firefox is still running. Close it so the profile lock is released, then press Enter.")
+        try:
+            input()
+        except EOFError:
+            pass
+
+    driver = build_driver(profile, headless=False)
+    try:
+        wait_for_login(driver, profile, 60, allow_manual_login=False)
+        update_meta(profile, "auth")
+        print(f"session ready for {profile}")
+        print(f"profile cache: {profile_root(profile)}")
+        if keep_open:
+            keep_window_open(driver)
+    finally:
+        driver.quit()
+
+
+def normalize_phone(target: str) -> str:
+    normalized = re.sub(r"\D", "", target)
+    if not normalized:
+        raise SystemExit(f"invalid phone target: {target}")
+    return normalized
+
+
+def target_is_phone(target: str) -> bool:
+    normalized = re.sub(r"[+\s().-]", "", target)
+    return normalized.isdigit() and len(re.sub(r"\D", "", target)) >= 7
+
+
+def clear_contenteditable(driver: webdriver.Firefox, element) -> None:
+    driver.execute_script("arguments[0].focus(); arguments[0].textContent = '';", element)
+    try:
+        element.send_keys(Keys.CONTROL, "a")
+        element.send_keys(Keys.DELETE)
+    except WebDriverException:
+        pass
+
+
+def type_message(element, text: str) -> None:
+    lines = text.splitlines() or [text]
+    for idx, line in enumerate(lines):
+        if line:
+            element.send_keys(line)
+        if idx < len(lines) - 1:
+            element.send_keys(Keys.SHIFT, Keys.ENTER)
+    element.send_keys(Keys.ENTER)
+
+
+def open_phone_chat(driver: webdriver.Firefox, phone_target: str) -> None:
+    phone = normalize_phone(phone_target)
+    url = f"{HOME_URL}send?phone={urllib.parse.quote(phone)}&type=phone_number&app_absent=0"
+    driver.get(url)
+
+
+def open_named_chat(driver: webdriver.Firefox, name_target: str) -> None:
+    driver.get(HOME_URL)
+    search_box = wait_js_element(driver, SEARCH_BOX_JS, SEND_TIMEOUT_SECONDS, "WhatsApp search box")
+    search_box.click()
+    clear_contenteditable(driver, search_box)
+    search_box.send_keys(name_target)
+
+    deadline = time.time() + SEND_TIMEOUT_SECONDS
+    while time.time() < deadline:
+        try:
+            result = driver.execute_script(CHAT_RESULT_JS, name_target)
+            if result:
+                driver.execute_script("arguments[0].click();", result)
+                return
+        except WebDriverException:
+            pass
+        time.sleep(1)
+    raise SystemExit(f"could not find a WhatsApp chat named {name_target}")
+
+
+def list_unread_chats(driver: webdriver.Firefox) -> list[dict]:
+    driver.get(HOME_URL)
+    try:
+        return driver.execute_script(UNREAD_CHATS_JS) or []
+    except WebDriverException as exc:
+        raise SystemExit(f"could not inspect unread chats: {exc}") from exc
+
+
+def wait_for_chat_messages(driver: webdriver.Firefox, timeout_seconds: int) -> None:
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        try:
+            count = driver.execute_script("return document.querySelectorAll('[data-pre-plain-text]').length")
+            if int(count or 0) > 0:
+                return
+        except WebDriverException:
+            pass
+        time.sleep(1)
+    raise SystemExit("could not load WhatsApp chat messages")
+
+
+def extract_unread_messages(driver: webdriver.Firefox, unread_count: int) -> list[dict]:
+    wait_for_chat_messages(driver, SEND_TIMEOUT_SECONDS)
+    try:
+        return driver.execute_script(CHAT_MESSAGES_JS, unread_count) or []
+    except WebDriverException as exc:
+        raise SystemExit(f"could not extract unread messages: {exc}") from exc
+
+
+def fetch_unread(profile: str, keep_open: bool, headless: bool) -> None:
+    if headless and keep_open:
+        print("ignoring --keep-open in headless mode")
+        keep_open = False
+    driver = build_driver(profile, headless=headless)
+    try:
+        wait_for_login(driver, profile, LOGIN_TIMEOUT_SECONDS, allow_manual_login=not headless)
+        unread_chats = list_unread_chats(driver)
+        results = []
+        for entry in unread_chats:
+            title = entry.get("title")
+            unread_count = int(entry.get("unread_count") or 0)
+            if not title or unread_count <= 0:
+                continue
+            open_named_chat(driver, title)
+            messages = extract_unread_messages(driver, unread_count)
+            results.append(
+                {
+                    "chat": title,
+                    "unread_count": unread_count,
+                    "messages": messages,
+                }
+            )
+        update_meta(profile, "fetch")
+        print(json.dumps(results, indent=2, ensure_ascii=True))
+        if keep_open:
+            keep_window_open(driver)
+    finally:
+        driver.quit()
+
+
+def send_message(profile: str, target: str, text: str, keep_open: bool, headless: bool) -> None:
+    if headless and keep_open:
+        print("ignoring --keep-open in headless mode")
+        keep_open = False
+    driver = build_driver(profile, headless=headless)
+    try:
+        wait_for_login(driver, profile, LOGIN_TIMEOUT_SECONDS, allow_manual_login=not headless)
+        if target_is_phone(target):
+            open_phone_chat(driver, target)
+        else:
+            open_named_chat(driver, target)
+
+        composer = wait_js_element(driver, MESSAGE_BOX_JS, SEND_TIMEOUT_SECONDS, "WhatsApp message box")
+        composer.click()
+        type_message(composer, text)
+        time.sleep(3)
+        update_meta(profile, "send")
+        print(f"sent message as {profile} to {target}")
+        if keep_open:
+            keep_window_open(driver)
+    finally:
+        driver.quit()
+
+
+def show_profile(profile: str) -> None:
+    meta = load_meta(profile) or {}
+    root = profile_root(profile)
+    browser = profile_browser_path(profile)
+    summary = {
+        "profile": sanitize_profile(profile),
+        "profile_root": str(root),
+        "browser_dir": str(browser),
+        "has_cached_session": browser.exists(),
+        "has_cached_meta": bool(meta),
+        "last_action": meta.get("last_action"),
+        "updated_at": meta.get("updated_at"),
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+
+
+def list_profiles() -> None:
+    root = resolve_profiles_root()
+    found = sorted([p.name for p in root.iterdir() if p.is_dir()])
+    if not found:
+        print("no cached profiles")
+        return
+    for item in found:
+        print(item)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="wit",
+        description="Use a persistent Firefox profile per WhatsApp account and send messages through WhatsApp Web.",
+    )
+    parser.add_argument("profile", nargs="?", help="profile label")
+    parser.add_argument("--fetch", action="store_true", help="fetch unread messages as JSON")
+    parser.add_argument("--send", dest="send_text", help="send a message through WhatsApp Web")
+    parser.add_argument("--to", dest="target", help="target chat name or phone number")
+    parser.add_argument(
+        "--keep-open",
+        action="store_true",
+        help="leave the browser open after auth/send",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="reuse a cached session in headless Firefox; not supported for auth",
+    )
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    if argv and argv[0] == "list":
+        list_profiles()
+        return 0
+
+    if argv and argv[0] == "logout":
+        parser = argparse.ArgumentParser(prog="wit logout", description="remove a cached browser profile")
+        parser.add_argument("profile")
+        args = parser.parse_args(argv[1:])
+        delete_profile(args.profile)
+        print(f"removed cached profile for {args.profile}")
+        return 0
+
+    if argv and argv[0] == "nickname":
+        parser = argparse.ArgumentParser(prog="wit nickname", description="rename a cached browser profile")
+        parser.add_argument("old_profile")
+        parser.add_argument("new_profile")
+        args = parser.parse_args(argv[1:])
+        rename_profile(args.old_profile, args.new_profile)
+        print(f"renamed cached profile {args.old_profile} -> {args.new_profile}")
+        return 0
+
+    if argv and argv[0] == "auth":
+        parser = argparse.ArgumentParser(prog="wit auth", description="open WhatsApp Web login and cache the browser session")
+        parser.add_argument("profile")
+        parser.add_argument("--keep-open", action="store_true")
+        parser.add_argument("--headless", action="store_true")
+        args = parser.parse_args(argv[1:])
+        ensure_session(args.profile, keep_open=args.keep_open, headless=args.headless)
+        return 0
+
+    if argv and argv[0] == "fetch":
+        parser = argparse.ArgumentParser(prog="wit fetch", description="fetch unread WhatsApp messages as JSON")
+        parser.add_argument("profile")
+        parser.add_argument("--keep-open", action="store_true")
+        parser.add_argument("--headless", action="store_true")
+        args = parser.parse_args(argv[1:])
+        fetch_unread(args.profile, keep_open=args.keep_open, headless=args.headless)
+        return 0
+
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.profile:
+        parser.print_help(sys.stderr)
+        return 2
+
+    if args.send_text:
+        if not args.target:
+            raise SystemExit("`wit <profile> --send ...` requires `--to <chat or phone>`")
+        send_message(args.profile, args.target, args.send_text, keep_open=args.keep_open, headless=args.headless)
+        return 0
+
+    if args.fetch:
+        fetch_unread(args.profile, keep_open=args.keep_open, headless=args.headless)
+        return 0
+
+    show_profile(args.profile)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
